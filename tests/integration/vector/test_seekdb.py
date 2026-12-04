@@ -121,3 +121,95 @@ async def test_full_text_and_hybrid_results_keep_relevance_order(backend) -> Non
     assert full_text['distances'][0] == sorted(full_text['distances'][0])
     assert hybrid['ids'][0] == ['best', 'weak', 'noise']
     assert hybrid['distances'][0] == sorted(hybrid['distances'][0])
+
+
+@pytest.mark.asyncio
+@pytest.mark.contract('hybrid_relevance')
+async def test_full_text_and_hybrid_handle_single_quotes_without_sql_error(backend) -> None:
+    database, collection = backend
+    documents = [
+        "Patients with Crohn's Disease show altered gut microbiota.",
+        "The 'charge zipper mechanism' controls protein translocation.",
+        'An unrelated document about astronomy.',
+    ]
+
+    await database.add_embeddings(
+        collection,
+        ['crohn', 'zipper', 'astro'],
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        [
+            {'file_id': item_id, 'document_id': item_id, 'text': document}
+            for item_id, document in zip(['crohn', 'zipper', 'astro'], documents, strict=True)
+        ],
+        documents,
+    )
+    seekdb_collection = await database.get_or_create_collection(collection)
+    await asyncio.to_thread(seekdb_collection.refresh_index)
+
+    for query_text, expected_top in (
+        ("Crohn's Disease.", 'crohn'),
+        ("The 'charge zipper mechanism' controls translocation.", 'zipper'),
+    ):
+        full_text = await database.search(
+            collection,
+            [1.0, 0.0, 0.0],
+            k=3,
+            search_type='full_text',
+            query_text=query_text,
+        )
+        hybrid = await database.search(
+            collection,
+            [0.0, 0.0, 1.0],
+            k=3,
+            search_type='hybrid',
+            query_text=query_text,
+            vector_weight=0.5,
+        )
+        assert expected_top in full_text['ids'][0]
+        assert expected_top in hybrid['ids'][0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.contract('hybrid_relevance')
+async def test_full_text_and_hybrid_handle_percent_signs_without_format_error(backend) -> None:
+    database, collection = backend
+    documents = [
+        '7-day-old adult Caenorhabditis elegans exhibit approximately 5% of the learning capacity seen in 1-day old adults.',
+        'Incidence of heart failure decreased by 10% in women since 1979.',
+        'An unrelated document about astronomy.',
+    ]
+
+    await database.add_embeddings(
+        collection,
+        ['elegans', 'heart', 'astro'],
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        [
+            {'file_id': item_id, 'document_id': item_id, 'text': document}
+            for item_id, document in zip(['elegans', 'heart', 'astro'], documents, strict=True)
+        ],
+        documents,
+    )
+    seekdb_collection = await database.get_or_create_collection(collection)
+    await asyncio.to_thread(seekdb_collection.refresh_index)
+
+    for query_text, expected_top in (
+        ('Caenorhabditis elegans exhibit 5% of the learning capacity.', 'elegans'),
+        ('Heart failure decreased by 10% in women.', 'heart'),
+    ):
+        full_text = await database.search(
+            collection,
+            [1.0, 0.0, 0.0],
+            k=3,
+            search_type='full_text',
+            query_text=query_text,
+        )
+        hybrid = await database.search(
+            collection,
+            [0.0, 0.0, 1.0],
+            k=3,
+            search_type='hybrid',
+            query_text=query_text,
+            vector_weight=0.5,
+        )
+        assert expected_top in full_text['ids'][0]
+        assert expected_top in hybrid['ids'][0]

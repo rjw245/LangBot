@@ -11,7 +11,7 @@ import zipfile
 
 import yaml
 
-from tools.regression.regression_api_checks import check, request
+from tools.regression.regression_api_checks import check, expected_access, request
 from tools.regression.evidence import checked, declare_expected_log_anomaly
 from tools.regression.regression_local_cases import api, auth_headers, endpoint, require
 from tools.regression.resource_cleanup import cleanup, journal
@@ -69,7 +69,12 @@ def package(name, version, *, broken=False):
 def wait_plugin_ready(suite, row, plugin_path, label):
     deadline = time.monotonic() + suite.timeout(PLUGIN_READY_TIMEOUT_SECONDS)
     while True:
+        started = datetime.now(timezone.utc)
         status, response = api(suite, 'GET', plugin_path)
+        if status == 404:
+            expected_access(
+                suite, row, 'GET', plugin_path, 404, started, 'Poll the installation while the worker starts.'
+            )
         require(status in {200, 404}, f'{label}: plugin readiness query failed with HTTP {status}')
         if status == 200:
             require(response.get('code') == 0, f'{label}: plugin readiness response was not successful')
@@ -185,6 +190,16 @@ def upload_broken_generation(suite, row, content, label, case, path):
             max_count=BROKEN_PLUGIN_FAILURE_MAX_COUNT,
             case=case['scenario'],
             reason='The lifecycle case deliberately crashes plugin initialization, which disconnects the worker.',
+            not_before=started,
+            not_after=finished,
+        )
+        declare_expected_log_anomaly(
+            suite,
+            row,
+            pattern='runtime|RUNTIME.IO|receive||Error receiving message: 标准输出流意外关闭。',
+            max_count=BROKEN_PLUGIN_FAILURE_MAX_COUNT,
+            case=case['scenario'],
+            reason='The lifecycle case can end the worker mid-frame while plugin initialization crashes.',
             not_before=started,
             not_after=finished,
         )

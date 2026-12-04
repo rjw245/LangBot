@@ -1,26 +1,67 @@
 """Exercise the daily workflow's published verdict, including incomplete runs."""
 
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import yaml
 
+from tools.entrypoints import regression_ci
 from tools.entrypoints.regression_ci import (
     SUITE_BUDGETS,
     _remove_box_container,
+    _stop_owned_process,
     apply_thread_drift_allowance,
     main,
+    merge_restart_log_anomalies,
     mixed_scenarios,
     suite_profile,
 )
 from tools.entrypoints.regression_coverage import load_catalog
 from tools.entrypoints.regression_suite import validate
+
+
+class OwnedProcessTeardownTests(unittest.TestCase):
+    def test_graceful_stop_terminates_leader_before_group_cleanup(self):
+        process = Mock(pid=1234)
+        process.poll.return_value = None
+
+        with patch('tools.entrypoints.regression_ci.os.killpg') as killpg:
+            _stop_owned_process(process, timeout=5)
+
+        process.terminate.assert_called_once_with()
+        process.wait.assert_called_once_with(timeout=5)
+        killpg.assert_has_calls([call(1234, signal.SIGTERM), call(1234, signal.SIGKILL)])
+
+    def test_timeout_escalates_to_sigkill(self):
+        process = Mock(pid=1234)
+        process.poll.return_value = None
+        process.wait.side_effect = [subprocess.TimeoutExpired(['service'], 5), 0]
+
+        with patch('tools.entrypoints.regression_ci.os.killpg') as killpg:
+            _stop_owned_process(process, timeout=5)
+
+        process.terminate.assert_called_once_with()
+        process.wait.assert_has_calls([call(timeout=5), call()])
+        killpg.assert_called_once_with(1234, signal.SIGKILL)
+
+    def test_missing_process_group_is_ignored_after_leader_exit(self):
+        process = Mock(pid=1234)
+        process.poll.return_value = 0
+
+        with patch('tools.entrypoints.regression_ci.os.killpg', side_effect=ProcessLookupError) as killpg:
+            _stop_owned_process(process, timeout=5)
+
+        process.terminate.assert_not_called()
+        killpg.assert_called_once_with(1234, signal.SIGTERM)
 
 
 class PipelinePermissionProfileTests(unittest.TestCase):
@@ -35,6 +76,108 @@ class PipelinePermissionProfileTests(unittest.TestCase):
 
 
 class CIProfileTest(unittest.TestCase):
+    def test_merge_restart_log_anomalies_preserves_both_evidence_sources(self):
+        with tempfile.TemporaryDirectory() as folder:
+            restart = Path(folder) / 'restart-checks'
+            suite = Path(folder) / 'gate/suite'
+            restart.mkdir()
+            suite.mkdir(parents=True)
+            restart_path = restart / 'expected-log-anomalies.json'
+            suite_path = suite / restart_path.name
+            suite_rules = [{'case': 'suite', 'max_count': 2}]
+            restart_rules = [{'case': 'first restart'}, {'case': 'second restart'}]
+            suite_path.write_text(json.dumps(suite_rules))
+            merge_restart_log_anomalies(restart, suite)
+            self.assertEqual(json.loads(suite_path.read_text()), suite_rules)
+            restart_path.write_text(json.dumps(restart_rules))
+            merge_restart_log_anomalies(restart, suite)
+            self.assertEqual(json.loads(suite_path.read_text()), restart_rules + suite_rules)
+            fresh_suite = Path(folder) / 'new-gate/suite'
+            merge_restart_log_anomalies(restart, fresh_suite)
+            self.assertEqual(json.loads((fresh_suite / restart_path.name).read_text()), restart_rules)
+            self.assertEqual(json.loads(restart_path.read_text()), restart_rules)
+
+    def test_run_finalizes_restart_evidence_on_success_and_failure(self):
+        for failure, bad_evidence in (
+            (None, False),
+            ('restart', False),
+            ('suite', False),
+            ('suite', True),
+            (None, True),
+        ):
+            with self.subTest(failure=failure, bad_evidence=bad_evidence), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder) / 'run'
+                suite = root / 'gate/suite'
+                filename = 'expected-log-anomalies.json'
+                restart_rule, suite_rule = {'case': 'restart'}, {'case': 'suite'}
+                run_error = RuntimeError(f'{failure} interrupted')
+
+                def restart_checks(_profile, _path, restart, _env, _restart_owned):
+                    restart.mkdir()
+                    (restart / filename).write_text(json.dumps([restart_rule]))
+                    if failure == 'restart':
+                        raise run_error
+                    return {'passed': True}
+
+                def supervise(*_args):
+                    suite.mkdir(parents=True)
+                    (suite / filename).write_text(json.dumps({} if bad_evidence else [suite_rule]))
+                    if failure == 'suite':
+                        raise run_error
+                    return {'passed': True}
+
+                argv = [
+                    'regression_ci',
+                    '--output',
+                    str(root),
+                    '--lbctl',
+                    'lbctl',
+                    '--restart-services',
+                    '--suite',
+                    'scenarios',
+                    '--scenario-groups',
+                    '--plugins',
+                    str(regression_ci.ROOT / 'plugins'),
+                    '--box-backend',
+                    'host',
+                    '--plugin-wheelhouse',
+                    folder,
+                ]
+                (Path(folder) / 'fixture.whl').touch()
+                with (
+                    patch('sys.argv', argv),
+                    patch.object(regression_ci, 'host_environment', return_value={}),
+                    patch.object(regression_ci, 'prepare_source_plugins', return_value={'plugins': []}),
+                    patch.object(regression_ci, 'package_marketplace', return_value=nullcontext('http://localhost')),
+                    patch.object(subprocess, 'Popen', return_value=Mock(pid=123)),
+                    patch.object(regression_ci, '_stop_owned_process') as stop,
+                    patch.object(regression_ci, 'ready'),
+                    patch.object(regression_ci.Suite, 'call', return_value={'workspace_uuid': 'ws'}),
+                    patch.object(regression_ci, 'api', return_value=(200, {'code': 0, 'data': {'token': 'test'}})),
+                    patch.object(regression_ci, 'install_plugins'),
+                    patch('tools.regression.regression_lifecycle_cases.run_restart_checks', side_effect=restart_checks),
+                    patch.object(regression_ci, 'supervise', side_effect=supervise),
+                    patch.object(regression_ci, 'write_report', return_value={'evidence_errors': []}),
+                    patch('builtins.print'),
+                ):
+                    if failure:
+                        with self.assertRaises(RuntimeError) as raised:
+                            main()
+                        self.assertIs(raised.exception, run_error)
+                        if bad_evidence:
+                            self.assertIn('must contain a list', ' '.join(run_error.__notes__))
+                    elif bad_evidence:
+                        with self.assertRaisesRegex(ValueError, 'must contain a list'):
+                            main()
+                    else:
+                        with self.assertRaises(SystemExit) as exited:
+                            main()
+                        self.assertEqual(exited.exception.code, 0)
+                self.assertEqual(stop.call_count, 4)
+                if not bad_evidence:
+                    expected = [restart_rule] if failure == 'restart' else [restart_rule, suite_rule]
+                    self.assertEqual(json.loads((suite / filename).read_text()), expected)
+
     def test_box_cleanup_is_bounded(self):
         with patch('tools.entrypoints.regression_ci.subprocess.run') as cleanup_run:
             cleanup_run.side_effect = subprocess.TimeoutExpired(['docker', 'rm', '-f', 'box'], 15)
@@ -931,6 +1074,7 @@ class MixedScheduleTest(unittest.TestCase):
             self.assertEqual(len(set(outputs)), 4)
             self.assertEqual(outputs, [f'.qa/daily-state-isolation/{name}/run' for name in expected_suites])
             for args in calls:
+                self.assertIn('--collect-coverage', args)
                 self.assertNotIn('--scenario-groups', args)
                 self.assertNotIn('--restart-services', args)
             for name in expected_suites:
@@ -1121,6 +1265,15 @@ class MixedScheduleTest(unittest.TestCase):
             bindir.mkdir()
             (bindir / 'python').symlink_to(sys.executable)
 
+            # Run the real aggregation entrypoints against the same tiny source tree as the coverage inputs.
+            shutil.copytree(repo_root / 'tools', root / 'tools', ignore=shutil.ignore_patterns('__pycache__', 'tests'))
+            (root / 'scripts').mkdir()
+            (root / 'scripts/module_graph.json').write_text('{"modules": {}}')
+            (root / 'scripts/storage_boundaries_readiness.json').write_text('{}')
+            source = root / 'src/langbot/a.py'
+            source.parent.mkdir(parents=True)
+            source.write_text('value = 1\n')
+
             suite_specs = [
                 (root / '.qa/artifacts/daily/daily/mixed/run', 'endurance', (), 'sqlite'),
                 (
@@ -1133,7 +1286,7 @@ class MixedScheduleTest(unittest.TestCase):
                 (root / '.qa/artifacts/api', 'api', (), 'sqlite'),
                 (root / '.qa/artifacts/state-isolation/state/run', 'state', (), 'sqlite'),
                 (root / '.qa/artifacts/state-isolation/isolation/run', 'isolation', (), 'sqlite'),
-                (root / '.qa/artifacts/state-isolation/cli/run', 'cli', (), 'sqlite'),
+                (root / '.qa/artifacts/state-isolation/.qa/daily-state-isolation/cli/run', 'cli', (), 'sqlite'),
                 (root / '.qa/artifacts/state-isolation/plugin-lifecycle/run', 'plugin-lifecycle', (), 'sqlite'),
                 (root / '.qa/artifacts/pg/mixed/run', 'endurance', (), 'postgresql'),
                 (root / '.qa/artifacts/pg/state/run', 'state', (), 'postgresql'),
@@ -1146,6 +1299,10 @@ class MixedScheduleTest(unittest.TestCase):
                 suite_dir = run_root / 'gate/suite'
                 suite_dir.mkdir(parents=True)
                 (suite_dir / 'profile.json').write_text(json.dumps(prof))
+                if sname != 'endurance' and 'faults' not in groups:
+                    (run_root / 'gate/e2e-coverage.json').write_text(
+                        json.dumps({'files': {'src/langbot/a.py': {'executed_lines': [1], 'missing_lines': []}}})
+                    )
                 rows = make_rows(prof['coverage_suite'], [case['name'] for case in prof['cases']])
                 if 'smoke' in prof:
                     (suite_dir / 'cases.json').write_text(json.dumps(rows))
@@ -1204,12 +1361,49 @@ class MixedScheduleTest(unittest.TestCase):
             self.assertEqual(not_run_blackbox, ['platform.real_adapter', 'retrieval.semantic_embedding'])
             contracts_by_id = {item['id']: item['status'] for item in coverage['contracts']}
             self.assertEqual(contracts_by_id['persistence.postgres_parity'], 'passed')
-            for area, expected_passed in (('api', 8), ('cli', 3), ('state', 4), ('isolation', 5), ('persistence', 5)):
+            for area, expected_passed in (('api', 8), ('cli', 3), ('state', 5), ('isolation', 5), ('persistence', 5)):
                 self.assertEqual(coverage['areas'][area]['passed'], expected_passed)
                 self.assertEqual(coverage['areas'][area]['status']['not_run'], 0)
             summary_text = summary.read_text()
             self.assertIn('| P0 | 48/48 | 100.0% | 0 | 0 | 0 | 0 | 0 |', summary_text)
             self.assertIn('Required blackbox priorities: P0 — PASS (48/48).', summary_text)
+
+            def core_inputs():
+                report = json.loads((root / '.qa/daily-coverage/e2e-coverage-report.json').read_text())
+                return report['coverage_json']
+
+            self.assertEqual(len(core_inputs()), 7)
+            self.assertIn('Coverage inputs: 7', summary_text)
+            for workload in ('mixed', 'faults'):
+                partial = subprocess.run(
+                    ['bash', '-e', '-c', aggregate_cmd],
+                    cwd=root,
+                    capture_output=True,
+                    text=True,
+                    env={**env, 'WORKLOAD': workload},
+                )
+                self.assertEqual(partial.returncode, 0, partial.stderr)
+                self.assertEqual(len(core_inputs()), 6)
+                self.assertFalse(any('/contracts/' in path for path in core_inputs()))
+
+            gate = root / '.qa/artifacts/api/gate'
+
+            def assert_collection_failure(reason):
+                failed = subprocess.run(
+                    ['bash', '-e', '-c', aggregate_cmd], cwd=root, capture_output=True, text=True, env=env
+                )
+                self.assertEqual(failed.returncode, 1)
+                self.assertIn(f'api: {reason}', failed.stderr)
+
+            errors = gate / 'e2e-coverage-errors.json'
+            errors.write_text('["collection failed"]')
+            assert_collection_failure(str(errors.relative_to(root)))
+            errors.unlink()
+            api_coverage = gate / 'e2e-coverage.json'
+            saved_coverage = api_coverage.read_text()
+            api_coverage.unlink()
+            assert_collection_failure('missing')
+            api_coverage.write_text(saved_coverage)
 
             api_profile = root / '.qa/artifacts/api/gate/suite/profile.json'
             saved_api_profile = api_profile.read_text()
@@ -1303,6 +1497,8 @@ class MixedScheduleTest(unittest.TestCase):
             calls = [line.split() for line in (root / 'calls.txt').read_text().splitlines()]
             self.assertEqual(len(calls), 2)
             self.assertEqual([args[args.index('--suite') + 1] for args in calls], ['endurance', 'state'])
+            self.assertNotIn('--collect-coverage', calls[0])
+            self.assertIn('--collect-coverage', calls[1])
             db_urls = [args[args.index('--database-url') + 1] for args in calls]
             self.assertEqual(len(set(db_urls)), 2)
             self.assertTrue(db_urls[0].endswith('/' + job['env']['PG_MIXED_DB']))

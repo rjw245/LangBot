@@ -981,6 +981,14 @@ OPERATION_DOCS: dict[str, OperationDoc] = {
         risk='read',
         exposure='all',
     ),
+    'monitoring.operation_logs': OperationDoc(
+        domain='monitoring',
+        label={'zh_Hans': '查询操作日志', 'en_US': 'Search operation logs'},
+        summary='Find who viewed or changed Workspace resources and inspect their recorded changes.',
+        description='Search audit records by substring, exact action, resource type or actor account UUID. Returns bounded changes and integrity verdicts for the selected page.',
+        risk='read',
+        exposure='assistant',
+    ),
     'monitoring.overview': OperationDoc(
         domain='monitoring',
         label={'zh_Hans': '监控总览', 'en_US': 'Monitoring Overview'},
@@ -1060,6 +1068,14 @@ OPERATION_DOCS: dict[str, OperationDoc] = {
         description='Reset test chat memory and clear session state for pipeline preview. Prerequisites: Call pipeline.list to obtain pipeline_uuid. Side effect: Deletes stored preview chat context.',
         risk='dangerous',
         exposure='all',
+    ),
+    'pipeline.configure_local_agent': OperationDoc(
+        domain='pipeline',
+        label={'zh_Hans': '配置 LocalAgent 流水线', 'en_US': 'Configure LocalAgent pipeline'},
+        summary='Configure a pipeline to use LocalAgent with a model, system prompt and knowledge bases.',
+        description='Discover IDs with pipeline.list, model.llm.list and knowledge.base.list. Sets the LocalAgent runner, replaces its prompt and complete knowledge base list, and binds the plugin when needed.',
+        risk='write',
+        exposure='assistant',
     ),
     'pipeline.copy': OperationDoc(
         domain='pipeline',
@@ -1308,6 +1324,22 @@ OPERATION_DOCS: dict[str, OperationDoc] = {
         description='Retrieve stdout/stderr logs and diagnostic traces produced by a running plugin. Prerequisites: Call plugin.list to obtain author and plugin_name.',
         risk='read',
         exposure='all',
+    ),
+    'plugin.permissions.get': OperationDoc(
+        domain='plugin',
+        label={'zh_Hans': '查看插件权限', 'en_US': 'Get Plugin Permissions'},
+        summary='Inspect declared and granted permissions for an installed plugin.',
+        description="Read a plugin installation's declared operations and capabilities, current grants, and pending confirmation state. Use plugin.list to identify author and plugin_name.",
+        risk='read',
+        exposure='assistant',
+    ),
+    'plugin.permissions.update': OperationDoc(
+        domain='plugin',
+        label={'zh_Hans': '确认插件权限', 'en_US': 'Confirm Plugin Permissions'},
+        summary='Set and confirm exact permissions for an installed plugin.',
+        description='Set only permissions declared by the plugin. Inspect plugin.permissions.get first. Pass the complete desired workspace_operations and capabilities lists; confirm=true activates the installation after the member reviews the exact grants in the assistant UI. Side effect: Changes plugin grants and may activate executable code.',
+        risk='dangerous',
+        exposure='assistant',
     ),
     'plugin.marketplace.search': OperationDoc(
         domain='plugin',
